@@ -1,7 +1,5 @@
-"""
-Requirements file for Process V3 E2E Test Suite
-Install with: pip install -r requirements.txt
-"""
+# Requirements for the Process V3 E2E test suite.
+# Install with: pip install -r tests/requirements.txt
 
 # Testing framework
 pytest>=7.4.0

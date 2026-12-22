@@ -378,10 +378,6 @@ export default function ProcessV4Page() {
 
         const file = files[0];
         trackFunnelEvent('file_selected', { label: file.name });
-        if (file.name.toLowerCase().endsWith('.json') && file.name.toLowerCase() !== 'conversations.json') {
-            alert("Please upload the specific file named 'conversations.json' from your ChatGPT export.");
-            return;
-        }
 
         startWorkflow(file);
     };

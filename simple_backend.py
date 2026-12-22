@@ -14,6 +14,7 @@ import asyncio
 import traceback
 import time
 import threading
+import tempfile
 from datetime import datetime
 from typing import List, Dict, Any, Optional, Callable
 from pathlib import Path
@@ -98,10 +99,64 @@ R2_SECRET_KEY = os.getenv("R2_SECRET_KEY")
 R2_BUCKET = os.getenv("R2_BUCKET_NAME")
 
 # Memory Tree feature flag
-MEMORY_TREE_ENABLED = os.getenv("MEMORY_TREE_ENABLED", "false").lower() == "true"
+MEMORY_TREE_ENABLED = os.getenv("MEMORY_TREE_ENABLED", "true").lower() == "true"
+
+def _parse_size_limit(value: str) -> int:
+    match = re.fullmatch(r"\s*(\d+)\s*(B|KB|KIB|MB|MIB|GB|GIB)?\s*", value, re.IGNORECASE)
+    if not match:
+        raise ValueError(f"Invalid MAX_FILE_SIZE value: {value!r}")
+    unit = (match.group(2) or "B").upper()
+    multiplier = {
+        "B": 1,
+        "KB": 1000,
+        "KIB": 1024,
+        "MB": 1000**2,
+        "MIB": 1024**2,
+        "GB": 1000**3,
+        "GIB": 1024**3,
+    }[unit]
+    return int(match.group(1)) * multiplier
+
 
 # Concurrent processing configuration
-MAX_CONCURRENT_CHUNKS = int(os.getenv("OPENAI_MAX_CONCURRENT_REQUESTS", "5"))
+MAX_CONCURRENT_CHUNKS = max(1, min(int(os.getenv("OPENAI_MAX_CONCURRENT_REQUESTS", "5")), 32))
+MAX_UPLOAD_BYTES = min(_parse_size_limit(os.getenv("MAX_FILE_SIZE", "100MB")), 100 * 1024 * 1024)
+MAX_ZIP_EXPANDED_BYTES = 100 * 1024 * 1024
+MAX_ZIP_ENTRIES = 10000
+OPENAI_CHUNK_SEMAPHORE = asyncio.Semaphore(MAX_CONCURRENT_CHUNKS)
+PACK_ANALYSIS_LOCKS: Dict[str, asyncio.Lock] = {}
+
+
+def get_pack_analysis_lock(pack_id: str) -> asyncio.Lock:
+    if pack_id not in PACK_ANALYSIS_LOCKS:
+        PACK_ANALYSIS_LOCKS[pack_id] = asyncio.Lock()
+    return PACK_ANALYSIS_LOCKS[pack_id]
+
+
+def log_import_metric(source_id: str, event: str, **fields: Any) -> None:
+    print(json.dumps({
+        "event": "source_import",
+        "source_id": source_id,
+        "stage": event,
+        "timestamp": datetime.utcnow().isoformat(),
+        **fields,
+    }, separators=(",", ":"), default=str), flush=True)
+
+
+def _failure_category(error: Exception) -> str:
+    status_code = getattr(error, "status_code", None)
+    if status_code == 429:
+        return "rate_limit"
+    if status_code is not None and status_code >= 500:
+        return "upstream_server"
+    if isinstance(error, (TimeoutError, asyncio.TimeoutError)):
+        return "timeout"
+    error_name = type(error).__name__.lower()
+    if "contentpolicy" in error_name:
+        return "content_policy"
+    if "connection" in error_name:
+        return "connection"
+    return "api_error"
 
 if MEMORY_TREE_ENABLED and MEMORY_TREE_AVAILABLE:
     print("🌳 Memory Tree ENABLED - will populate knowledge graph during analysis")
@@ -111,6 +166,10 @@ else:
     print("📝 Memory Tree DISABLED - using text-only mode")
 
 print(f"⚡ Concurrent chunk processing: {MAX_CONCURRENT_CHUNKS} chunks at a time")
+print(
+    f"📥 Upload limits: {MAX_UPLOAD_BYTES // (1024 * 1024)} MiB per file, "
+    f"{MAX_ZIP_EXPANDED_BYTES // (1024 * 1024)} MiB expanded ZIP size"
+)
 
 # Create a properly configured requests session with SSL verification
 r2_session = requests.Session()
@@ -809,7 +868,8 @@ async def openai_call_with_retry(openai_client, max_retries=3, job_id=None, **kw
                 raise Exception(f"Job {job_id} was cancelled")
             
             # Run the blocking OpenAI call in a thread pool to avoid blocking the event loop
-            response = await asyncio.to_thread(openai_client.chat.completions.create, **kwargs)
+            async with OPENAI_CHUNK_SEMAPHORE:
+                response = await asyncio.to_thread(openai_client.chat.completions.create, **kwargs)
             
             # Check for cancellation after call completes
             if job_id and job_id in cancelled_jobs:
@@ -845,11 +905,17 @@ async def openai_call_with_retry(openai_client, max_retries=3, job_id=None, **kw
                 raise e
             
             # Retry connection/network errors
-            if attempt < max_retries - 1 and any(term in error_str for term in [
-                'connection', 'timeout', 'network', 'ssl', 'socket', 'read timed out'
-            ]):
-                wait_time = (attempt + 1) * 2  # Exponential backoff: 2, 4, 6 seconds
-                print(f"🔄 Retrying in {wait_time} seconds due to connection error...")
+            status_code = getattr(e, "status_code", None)
+            is_transient = (
+                status_code in (408, 429)
+                or (status_code is not None and status_code >= 500)
+                or any(term in error_str for term in [
+                    'connection', 'timeout', 'timed out', 'network', 'ssl', 'socket'
+                ])
+            )
+            if attempt < max_retries - 1 and is_transient:
+                wait_time = min(2 ** (attempt + 1), 8)
+                print(f"🔄 Retrying in {wait_time} seconds after transient API error...")
                 
                 # Check for cancellation during wait
                 for i in range(wait_time):
@@ -1383,9 +1449,9 @@ def extract_text_from_structure(obj: Any, extracted_texts=None, depth=0, progres
     if seen_objects is None:
         seen_objects = set()
     
-    # Prevent infinite recursion - keep aggressive limit
+    # Fail explicitly instead of returning a partial export.
     if depth > 50:
-        return extracted_texts
+        raise ValueError("Conversation export nesting exceeds the supported depth of 50.")
     
     # Check for circular references
     obj_id = id(obj)
@@ -1404,19 +1470,17 @@ def extract_text_from_structure(obj: Any, extracted_texts=None, depth=0, progres
                 if key in obj:
                     extract_text_from_structure(obj[key], extracted_texts, depth + 1, progress_callback, total_items, current_item, seen_objects, text_set)
             
-            # Then check all other keys with improved batching
-            processed = 0
+            # Then check all other keys.
             for key, value in obj.items():
-                if key not in text_keys and processed < 500:  # Keep comprehensive limit
+                if key not in text_keys:
                     extract_text_from_structure(value, extracted_texts, depth + 1, progress_callback, total_items, current_item, seen_objects, text_set)
-                    processed += 1
                     
         elif isinstance(obj, list):
             # OPTIMIZED: Reduce progress callback frequency dramatically
-            list_len = min(len(obj), 5000)
+            list_len = len(obj)
             progress_interval = max(200, list_len // 20)  # Report progress every 200 items OR 5% chunks
             
-            for i, item in enumerate(obj[:5000]):
+            for i, item in enumerate(obj):
                 # OPTIMIZED: Much less frequent progress updates (10x reduction)
                 if progress_callback and len(obj) > 500 and i % progress_interval == 0:
                     progress = (i + 1) / list_len * 100
@@ -1479,68 +1543,162 @@ def extract_conversations_from_zip(zip_bytes: bytes) -> str:
     except Exception as e:
         raise ValueError(f"Error extracting ZIP: {str(e)}")
 
-def extract_text_from_zip(zip_bytes: bytes) -> str:
-    """Extract supported text content from a ZIP file.
-
-    Priority:
-    1. If the archive contains conversations.json, return that content directly.
-    2. Otherwise, unpack supported files and combine their extracted text.
-    """
+def _extract_text_from_zip_archive(zip_file: zipfile.ZipFile) -> str:
+    """Extract supported text content without unpacking archive paths to disk."""
     try:
-        with zipfile.ZipFile(io.BytesIO(zip_bytes)) as zip_file:
-            names = zip_file.namelist()
-
-            for file_name in names:
-                if file_name.endswith('conversations.json'):
-                    print(f"📦 Found conversations.json in ZIP: {file_name}")
-                    return zip_file.read(file_name).decode('utf-8')
-
-            extracted_sections = []
-            supported_extensions = (
-                '.txt', '.md', '.markdown', '.csv', '.json',
-                '.pdf', '.docx', '.doc'
-            )
-
-            for file_name in names:
-                normalized_name = file_name.lower()
-                if file_name.endswith('/') or normalized_name.startswith('__macosx/'):
-                    continue
-                if not normalized_name.endswith(supported_extensions):
-                    continue
-
-                try:
-                    file_bytes = zip_file.read(file_name)
-                    if not file_bytes:
-                        continue
-
-                    if normalized_name.endswith('.pdf'):
-                        extracted_text = extract_text_from_pdf(file_bytes)
-                    elif normalized_name.endswith(('.docx', '.doc')):
-                        extracted_text = extract_text_from_docx(file_bytes)
-                    else:
-                        try:
-                            extracted_text = file_bytes.decode('utf-8')
-                        except UnicodeDecodeError:
-                            extracted_text = file_bytes.decode('utf-8', errors='ignore')
-
-                    if extracted_text and extracted_text.strip():
-                        extracted_sections.append(
-                            f"\n\n===== FILE: {file_name} =====\n{extracted_text.strip()}"
-                        )
-                except Exception as file_error:
-                    print(f"⚠️ Skipping ZIP entry {file_name}: {file_error}")
-
-            if extracted_sections:
-                print(f"📦 Extracted {len(extracted_sections)} supported file(s) from ZIP")
-                return ''.join(extracted_sections).strip()
-
+        entries = zip_file.infolist()
+        if len(entries) > MAX_ZIP_ENTRIES:
+            raise ValueError(f"ZIP contains more than {MAX_ZIP_ENTRIES} entries.")
+        expanded_size = sum(entry.file_size for entry in entries if not entry.is_dir())
+        if expanded_size > MAX_ZIP_EXPANDED_BYTES:
             raise ValueError(
-                "ZIP file did not contain supported files. Include txt, md, csv, json, pdf, docx, or conversations.json."
+            f"ZIP expands beyond the {MAX_ZIP_EXPANDED_BYTES // (1024 * 1024)} MiB limit."
             )
+
+        conversation_entry = next(
+            (entry for entry in entries if entry.filename.lower().endswith("conversations.json")),
+            None
+        )
+        supported_extensions = (
+            '.txt', '.md', '.markdown', '.csv', '.json',
+            '.pdf', '.docx', '.doc'
+        )
+        selected_entries = [conversation_entry] if conversation_entry else [
+            entry for entry in entries
+            if not entry.is_dir()
+            and not entry.filename.lower().startswith('__macosx/')
+            and entry.filename.lower().endswith(supported_extensions)
+        ]
+
+        extracted_sections = []
+        actual_size = 0
+        for entry in selected_entries:
+            file_bytes = bytearray()
+            with zip_file.open(entry) as member:
+                while True:
+                    block = member.read(1024 * 1024)
+                    if not block:
+                        break
+                    actual_size += len(block)
+                    if actual_size > MAX_ZIP_EXPANDED_BYTES:
+                        raise ValueError(
+                            f"ZIP expands beyond the {MAX_ZIP_EXPANDED_BYTES // (1024 * 1024)} MiB limit."
+                        )
+                    file_bytes.extend(block)
+
+            if conversation_entry is entry:
+                print(f"📦 Found conversations.json in ZIP: {entry.filename}")
+                return bytes(file_bytes).decode('utf-8')
+
+            normalized_name = entry.filename.lower()
+            if normalized_name.endswith('.pdf'):
+                extracted_text = extract_text_from_pdf(bytes(file_bytes))
+            elif normalized_name.endswith(('.docx', '.doc')):
+                extracted_text = extract_text_from_docx(bytes(file_bytes))
+            else:
+                extracted_text = bytes(file_bytes).decode('utf-8', errors='ignore')
+
+            if extracted_text and extracted_text.strip():
+                extracted_sections.append(
+                    f"\n\n===== FILE: {entry.filename} =====\n{extracted_text.strip()}"
+                )
+
+        if extracted_sections:
+            print(f"📦 Extracted {len(extracted_sections)} supported file(s) from ZIP")
+            return ''.join(extracted_sections).strip()
+
+        raise ValueError(
+            "ZIP file did not contain supported files. Include txt, md, csv, json, pdf, docx, or conversations.json."
+        )
     except zipfile.BadZipFile:
         raise ValueError("Invalid ZIP file")
+    except ValueError:
+        raise
     except Exception as e:
         raise ValueError(f"Error extracting ZIP: {str(e)}")
+
+
+def extract_text_from_zip(zip_bytes: bytes) -> str:
+    try:
+        with zipfile.ZipFile(io.BytesIO(zip_bytes)) as zip_file:
+            return _extract_text_from_zip_archive(zip_file)
+    except zipfile.BadZipFile as error:
+        raise ValueError("Invalid ZIP file") from error
+
+
+def extract_text_from_zip_file(file_path: str) -> str:
+    try:
+        with zipfile.ZipFile(file_path) as zip_file:
+            return _extract_text_from_zip_archive(zip_file)
+    except zipfile.BadZipFile as error:
+        raise ValueError("Invalid ZIP file") from error
+
+
+def extract_file_content(file_path: str, filename: str) -> str:
+    filename_lower = filename.lower()
+    if filename_lower.endswith('.zip'):
+        return extract_text_from_zip_file(file_path)
+    if filename_lower.endswith('.pdf'):
+        return extract_text_from_pdf(Path(file_path).read_bytes())
+    if filename_lower.endswith(('.docx', '.doc')):
+        return extract_text_from_docx(Path(file_path).read_bytes())
+    return Path(file_path).read_bytes().decode('utf-8', errors='ignore')
+
+
+def remove_staged_file(staged_path: str, source_id: str = "upload") -> None:
+    try:
+        os.unlink(staged_path)
+    except FileNotFoundError:
+        pass
+    except OSError as cleanup_error:
+        log_import_metric(
+            source_id,
+            "staging_cleanup_failed",
+            error_type=type(cleanup_error).__name__,
+        )
+
+
+async def stage_uploaded_file(file: UploadFile, filename: str) -> tuple[str, int]:
+    suffix = Path(filename).suffix[:20]
+    staged_file = tempfile.NamedTemporaryFile(prefix="ucp-upload-", suffix=suffix, delete=False)
+    staged_path = staged_file.name
+    file_size = 0
+    try:
+        with staged_file:
+            while block := await file.read(1024 * 1024):
+                file_size += len(block)
+                if file_size > MAX_UPLOAD_BYTES:
+                    raise HTTPException(
+                        status_code=413,
+                        detail=f"File exceeds the {MAX_UPLOAD_BYTES // (1024 * 1024)} MiB upload limit.",
+                    )
+                await asyncio.to_thread(staged_file.write, block)
+        return staged_path, file_size
+    except Exception:
+        remove_staged_file(staged_path)
+        raise
+
+
+async def stage_request_body(request: Request, filename: str) -> tuple[str, int]:
+    suffix = Path(filename).suffix[:20]
+    staged_file = tempfile.NamedTemporaryFile(prefix="ucp-upload-", suffix=suffix, delete=False)
+    staged_path = staged_file.name
+    file_size = 0
+    try:
+        with staged_file:
+            async for block in request.stream():
+                file_size += len(block)
+                if file_size > MAX_UPLOAD_BYTES:
+                    raise HTTPException(
+                        status_code=413,
+                        detail=f"File exceeds the {MAX_UPLOAD_BYTES // (1024 * 1024)} MiB upload limit.",
+                    )
+                await asyncio.to_thread(staged_file.write, block)
+        return staged_path, file_size
+    except Exception:
+        remove_staged_file(staged_path)
+        raise
+
 
 def extract_text_from_pdf(pdf_bytes: bytes) -> str:
     """Extract text from PDF using PyPDF2 and fix word-per-line formatting"""
@@ -1586,6 +1744,12 @@ def extract_text_from_docx(docx_bytes: bytes) -> str:
     try:
         
         docx_file = io.BytesIO(docx_bytes)
+        with zipfile.ZipFile(docx_file) as docx_archive:
+            entries = docx_archive.infolist()
+            expanded_size = sum(entry.file_size for entry in entries if not entry.is_dir())
+            if len(entries) > MAX_ZIP_ENTRIES or expanded_size > MAX_ZIP_EXPANDED_BYTES:
+                raise ValueError("DOCX archive exceeds the supported decompressed size or entry count.")
+        docx_file.seek(0)
         doc = Document(docx_file)
         
         extracted_text = []
@@ -1630,8 +1794,8 @@ def extract_from_text_content(file_content: str) -> List[str]:
             try:
                 data = json.loads(file_content)
                 return extract_text_from_structure(data)
-            except:
-                pass  # Continue with text processing
+            except json.JSONDecodeError as error:
+                raise ValueError(f"Invalid JSON export: {error.msg} at line {error.lineno}, column {error.colno}") from error
         
         # Filter patterns for metadata and navigation elements
         metadata_patterns = [
@@ -1777,7 +1941,7 @@ def extract_from_text_content(file_content: str) -> List[str]:
                 
                 # Semantic duplicate detection: normalize for comparison
                 # Only collapse whitespace and lowercase - preserve numbers and meaningful punctuation
-                semantic_hash = ' '.join(combined.lower().split())[:250]
+                semantic_hash = ' '.join(combined.lower().split())
                 
                 # RELAXED: Reduced minimum length from 20 to 10 for shorter but meaningful content
                 if combined not in text_set and semantic_hash not in semantic_set and len(combined) > 10:
@@ -1787,6 +1951,7 @@ def extract_from_text_content(file_content: str) -> List[str]:
     
     except Exception as e:
         print(f"Error processing text content: {e}")
+        raise
 
 
     return extracted_texts
@@ -2045,63 +2210,57 @@ class ConversationURLRequest(BaseModel):
 
 
 def _chunk_text(combined_text: str, source_id: str, progress_callback: Optional[Callable[[int, int], None]] = None) -> list:
-    """CPU-bound chunking logic — runs in a thread pool to avoid blocking the event loop."""
-    max_tokens_per_chunk = 100000
-    initial_chunk_size = 400000
-    overlap = 20000
-    total_length = len(combined_text)
+    """Split text into lossless, token-bounded chunks off the event loop."""
+    max_tokens_per_chunk = 80000
+    window_chars = 400000
     chunks = []
+    total_length = len(combined_text)
+    if not combined_text:
+        return chunks
 
-    if total_length > initial_chunk_size:
-        print(f"📦 Starting dynamic chunking: {total_length:,} chars, target {max_tokens_per_chunk:,} tokens/chunk")
-        chunk_count = 0
-        position = 0
-        while position < total_length:
-            chunk_end = min(position + initial_chunk_size, total_length)
-            chunk = combined_text[position:chunk_end]
-            chunk_tokens = count_tokens(chunk)
-            actual_chunk_size = len(chunk)
+    processed_chars = 0
+    while processed_chars < total_length:
+        window_end = min(processed_chars + window_chars, total_length)
+        token_ids = encoder.encode(combined_text[processed_chars:window_end], disallowed_special=())
+        token_position = 0
 
-            if chunk_tokens > max_tokens_per_chunk:
-                chars_per_token = len(chunk) / chunk_tokens
-                safe_size = int(max_tokens_per_chunk * chars_per_token * 0.90)
-                safe_size = max(safe_size, 30000)
-                chunk = combined_text[position:position + safe_size]
-                chunk_tokens = count_tokens(chunk)
-                actual_chunk_size = len(chunk)
+        while token_position < len(token_ids):
+            token_end = min(token_position + max_tokens_per_chunk, len(token_ids))
+            while token_end > token_position:
+                token_bytes = encoder.decode_bytes(token_ids[token_position:token_end])
+                try:
+                    chunk = token_bytes.decode("utf-8")
+                    break
+                except UnicodeDecodeError as error:
+                    if error.end < len(token_bytes):
+                        raise ValueError("Tokenizer produced an invalid UTF-8 boundary.") from error
+                    token_end -= 1
             else:
-                if chunk_count % 20 == 0:
-                    print(f"Chunk {chunk_count + 1}: {actual_chunk_size:,} chars, {chunk_tokens:,} tokens")
+                raise ValueError("Unable to find a valid UTF-8 token boundary.")
 
             chunks.append(chunk)
-            chunk_count += 1
+            token_position = token_end
 
-            advance_by = max(actual_chunk_size - overlap, initial_chunk_size // 4)
-            position += advance_by
-
-            if chunk_count % 10 == 0:
-                progress_pct = int((position / total_length) * 100)
-                print(f"Chunking progress: {chunk_count} chunks, {progress_pct}% complete")
-                if progress_callback:
-                    progress_callback(chunk_count, progress_pct)
-
-        if progress_callback and len(chunks) > 0:
-            final_progress = min(99, calculate_progress_percent(position, total_length, min_percent=20, max_percent=99))
-            progress_callback(len(chunks), final_progress)
-        print(f"✅ Created {len(chunks)} chunks for source {source_id}")
-    else:
-        chunks.append(combined_text)
-        chunk_tokens = count_tokens(combined_text)
-        total_length_val = len(combined_text)
+        processed_chars = window_end
         if progress_callback:
-            progress_callback(1, 99)
-        print(f"Created 1 chunk for source {source_id} ({total_length_val:,} chars, {chunk_tokens:,} tokens)")
+            progress_callback(len(chunks), min(99, int(processed_chars / total_length * 99)))
+        if len(chunks) % 10 == 0:
+            print(f"Chunking progress: {len(chunks)} chunks, {processed_chars / total_length:.0%} complete")
 
+    print(f"✅ Created {len(chunks)} token-bounded chunks for source {source_id}")
     return chunks
 
 
-async def extract_and_chunk_source(pack_id: str, source_id: str, file_content: str, filename: str, user: AuthenticatedUser):
+async def extract_and_chunk_source(
+    pack_id: str,
+    source_id: str,
+    file_content: Optional[str],
+    filename: str,
+    user: AuthenticatedUser,
+    staged_file_path: Optional[str] = None,
+):
     """Step 1: Extract and chunk the source (NO OpenAI calls, NO credit deduction)"""
+    started_at = time.perf_counter()
     try:
         print(f"🔄 Extracting and chunking source {source_id} for pack {pack_id}")
         
@@ -2116,12 +2275,35 @@ async def extract_and_chunk_source(pack_id: str, source_id: str, file_content: s
             }).execute()
         )
         
-        # Step 1: Extract text
+        # Step 1: Read staged uploads and extract text
+        extraction_started_at = time.perf_counter()
+        if staged_file_path:
+            file_content = await asyncio.to_thread(extract_file_content, staged_file_path, filename)
+        if file_content is None:
+            raise ValueError("Source content was not provided.")
+
         extracted_texts = await asyncio.to_thread(extract_from_text_content, file_content)
+        combined_text = "\n\n".join(extracted_texts)
+        if not combined_text.strip():
+            raise ValueError("No meaningful text was found in the uploaded source.")
+        log_import_metric(
+            source_id,
+            "extract",
+            duration_ms=round((time.perf_counter() - extraction_started_at) * 1000),
+            extracted_characters=len(combined_text),
+        )
         
         # Store extracted text in R2
         extracted_path = f"{user.r2_directory}/{pack_id}/{source_id}/extracted.txt"
-        await asyncio.to_thread(upload_to_r2, extracted_path, "\n\n".join(extracted_texts))
+        extracted_store_started_at = time.perf_counter()
+        if not await asyncio.to_thread(upload_to_r2, extracted_path, combined_text):
+            raise OSError("Failed to persist extracted text to object storage.")
+        log_import_metric(
+            source_id,
+            "extract_store",
+            duration_ms=round((time.perf_counter() - extracted_store_started_at) * 1000),
+            characters=len(combined_text),
+        )
         
         # Text extraction is done; chunking begins next.
         await asyncio.to_thread(
@@ -2135,7 +2317,6 @@ async def extract_and_chunk_source(pack_id: str, source_id: str, file_content: s
         
         # Step 2: Dynamic chunking (CPU-bound — runs off the event loop in a thread pool)
         print(f"✂️ Chunking text for source {source_id}")
-        combined_text = "\n\n".join(extracted_texts)
         total_length = len(combined_text)
 
         def report_chunking_progress(chunk_count: int, progress_pct: int):
@@ -2150,14 +2331,28 @@ async def extract_and_chunk_source(pack_id: str, source_id: str, file_content: s
             except Exception as progress_error:
                 print(f"⚠️ Failed to persist chunking progress for {source_id}: {progress_error}", flush=True)
 
+        chunking_started_at = time.perf_counter()
         chunks = await asyncio.to_thread(_chunk_text, combined_text, source_id, report_chunking_progress)
-
-        chunk_tokens = count_tokens(chunks[0]) if chunks else 0
+        log_import_metric(
+            source_id,
+            "chunk",
+            duration_ms=round((time.perf_counter() - chunking_started_at) * 1000),
+            chunk_count=len(chunks),
+            extracted_characters=total_length,
+        )
         
         # Store chunks in R2
         chunked_path = f"{user.r2_directory}/{pack_id}/{source_id}/chunked.json"
         chunks_json = json.dumps(chunks)
-        await asyncio.to_thread(upload_to_r2, chunked_path, chunks_json)
+        chunk_store_started_at = time.perf_counter()
+        if not await asyncio.to_thread(upload_to_r2, chunked_path, chunks_json):
+            raise OSError("Failed to persist chunks to object storage.")
+        log_import_metric(
+            source_id,
+            "chunk_store",
+            duration_ms=round((time.perf_counter() - chunk_store_started_at) * 1000),
+            characters=len(chunks_json),
+        )
         print(f"✅ Chunks uploaded successfully to R2", flush=True)
         
         # Update status to ready_for_analysis (extraction done, awaiting credit confirmation)
@@ -2177,21 +2372,38 @@ async def extract_and_chunk_source(pack_id: str, source_id: str, file_content: s
         avg_chunk_size = total_length // len(chunks) if len(chunks) > 0 else 0
         print(f"Stats: {total_length:,} chars -> {len(chunks)} chunks (~{avg_chunk_size:,} chars/chunk avg)", flush=True)
         print(f"⏸️  Source {source_id} ready - waiting for user to click 'Analyze'", flush=True)
+        log_import_metric(
+            source_id,
+            "extraction_complete",
+            duration_ms=round((time.perf_counter() - started_at) * 1000),
+            input_characters=total_length,
+            chunk_count=len(chunks),
+        )
         
         return len(chunks)
         
     except Exception as e:
         print(f"❌ Error extracting/chunking source {source_id}: {e}")
+        log_import_metric(
+            source_id,
+            "extraction_failed",
+            duration_ms=round((time.perf_counter() - started_at) * 1000),
+            error_type=type(e).__name__,
+        )
         await asyncio.to_thread(log_source_processing, source_id, "extraction", "failed", error=str(e))
         await asyncio.to_thread(
             lambda: supabase.rpc("update_source_status", {
                 "user_uuid": user.user_id,
                 "target_source_id": source_id,
                 "status_param": "failed",
-                "progress_param": 0
+                "progress_param": 0,
+                "error_message_param": str(e)[:1000]
             }).execute()
         )
         raise ExtractionError(source_id, str(e))
+    finally:
+        if staged_file_path:
+            remove_staged_file(staged_file_path, source_id)
 
 def apply_redaction_filters(text: str) -> str:
     """Lightweight redaction to mask obvious personal identifiers before analysis."""
@@ -2212,7 +2424,8 @@ async def _analyze_single_chunk(
     total_chunks: int,
     filename: str,
     system_prompt: str,
-    openai_client: Any
+    openai_client: Any,
+    source_id: str,
 ) -> dict:
     """
     Process a single chunk for analysis (used in concurrent batches).
@@ -2220,6 +2433,7 @@ async def _analyze_single_chunk(
     Returns:
         dict with analysis, input_tokens, output_tokens, cost, index
     """
+    started_at = time.perf_counter()
     try:
         redacted_chunk = apply_redaction_filters(chunk)
 
@@ -2261,6 +2475,8 @@ async def _analyze_single_chunk(
         )
         
         analysis = response.choices[0].message.content
+        if not analysis or not analysis.strip():
+            raise ValueError("The model returned an empty analysis.")
         
         # Check for content policy refusal
         if analysis and ("cannot assist" in analysis.lower() or "i'm sorry" in analysis.lower()[:50]):
@@ -2271,16 +2487,37 @@ async def _analyze_single_chunk(
         output_tokens = response.usage.completion_tokens
         cost = (input_tokens * 0.00015 / 1000) + (output_tokens * 0.0006 / 1000)
         
-        return {
+        result = {
             "index": chunk_idx,
             "analysis": analysis,
             "input_tokens": input_tokens,
             "output_tokens": output_tokens,
             "cost": cost
         }
+        log_import_metric(
+            source_id,
+            "chunk_analysis",
+            chunk_index=chunk_idx + 1,
+            model="gpt-4o-mini",
+            status="succeeded",
+            duration_ms=round((time.perf_counter() - started_at) * 1000),
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
+        )
+        return result
         
     except Exception as e:
-        # Re-raise so gather() can catch it
+        log_import_metric(
+            source_id,
+            "chunk_analysis",
+            chunk_index=chunk_idx + 1,
+            model="gpt-4o-mini",
+            status="failed",
+            error_category=_failure_category(e),
+            error_type=type(e).__name__,
+            http_status=getattr(e, "status_code", None),
+            duration_ms=round((time.perf_counter() - started_at) * 1000),
+        )
         raise
 
 
@@ -2290,6 +2527,7 @@ async def analyze_source_chunks(pack_id: str, source_id: str, filename: str, use
     Args:
         max_chunks: Optional limit on number of chunks to analyze (for partial analysis with limited credits)
     """
+    analysis_started_at = time.perf_counter()
     try:
         log_source_processing(source_id, "analysis", "started")
         print(f"Starting analysis for source {source_id}")
@@ -2310,6 +2548,10 @@ async def analyze_source_chunks(pack_id: str, source_id: str, filename: str, use
             raise Exception("Chunks not found - extraction may have failed")
         
         all_chunks = json.loads(chunks_data)
+        if not isinstance(all_chunks, list) or not all_chunks or not all(
+            isinstance(chunk, str) for chunk in all_chunks
+        ):
+            raise ValueError("Stored source chunks are missing or invalid.")
         
         # Limit chunks if max_chunks is specified
         if max_chunks is not None and max_chunks < len(all_chunks):
@@ -2330,20 +2572,11 @@ async def analyze_source_chunks(pack_id: str, source_id: str, filename: str, use
         total_input_tokens = 0
         total_output_tokens = 0
         total_cost = 0.0
-        failed_chunks_count = 0  # Track chunks that failed due to content policy
+        failed_chunk_errors = []
         
         # Prepare paths for saving analysis
         pack_analyzed_path = f"{user.r2_directory}/{pack_id}/complete_analyzed.txt"
         analyzed_path = f"{user.r2_directory}/{pack_id}/{source_id}/analyzed.txt"
-        
-        # Get existing pack content (if any) - async to avoid blocking
-        existing_pack_content = await download_from_r2_async(pack_analyzed_path, silent_404=True) or ""
-        
-        # Add source separator
-        if existing_pack_content:
-            source_header = f"\n\n--- SOURCE: {filename} ---\n\n"
-        else:
-            source_header = f"--- SOURCE: {filename} ---\n\n"
         
         base_system_prompt = "You are a personal data analysis assistant analyzing user-owned documents. Extract key insights concisely and comprehensively."
         if custom_system_prompt:
@@ -2368,16 +2601,18 @@ async def analyze_source_chunks(pack_id: str, source_id: str, filename: str, use
         
         # Adaptive batch size based on total chunks for better progress feedback
         if len(chunks) <= 7:
-            BATCH_SIZE = 3  # Very small files: more frequent updates
+            BATCH_SIZE = min(3, MAX_CONCURRENT_CHUNKS)  # Very small files: more frequent updates
         elif len(chunks) <= 15:
-            BATCH_SIZE = 2  # Small-medium files (including 10 chunks): optimal feedback
+            BATCH_SIZE = min(2, MAX_CONCURRENT_CHUNKS)  # Small-medium files (including 10 chunks): optimal feedback
         elif len(chunks) <= 50:
-            BATCH_SIZE = 5  # Medium files: balance speed and feedback
+            BATCH_SIZE = min(5, MAX_CONCURRENT_CHUNKS)  # Medium files: balance speed and feedback
         else:
-            BATCH_SIZE = 10  # Large files: maximum speed
+            BATCH_SIZE = MAX_CONCURRENT_CHUNKS
         
         all_analyses = []  # Store all analysis results with their indices
         successfully_processed_chunks = 0  # Track chunks that were successfully analyzed
+        total_batches = (len(chunks) + BATCH_SIZE - 1) // BATCH_SIZE
+        persisted_batch_numbers = []
         
         print(f"\n🚀 [CONCURRENT ANALYSIS] Processing {len(chunks)} chunks in batches of {BATCH_SIZE}")
         
@@ -2391,14 +2626,13 @@ async def analyze_source_chunks(pack_id: str, source_id: str, filename: str, use
                     "target_source_id": source_id,
                     "status_param": "failed",
                     "progress_param": 0,
-                    "processed_chunks_param": batch_start
+                    "processed_chunks_param": successfully_processed_chunks
                 }).execute())
                 return
             
             batch_end = min(batch_start + BATCH_SIZE, len(chunks))
             batch = chunks[batch_start:batch_end]
             batch_num = (batch_start // BATCH_SIZE) + 1
-            total_batches = (len(chunks) + BATCH_SIZE - 1) // BATCH_SIZE
             
             print(f"\n📦 [BATCH {batch_num}/{total_batches}] Processing chunks {batch_start + 1}-{batch_end}")
            
@@ -2412,7 +2646,8 @@ async def analyze_source_chunks(pack_id: str, source_id: str, filename: str, use
                     total_chunks=len(chunks),
                     filename=filename,
                     system_prompt=system_prompt,
-                    openai_client=openai_client
+                    openai_client=openai_client,
+                    source_id=source_id,
                 )
                 tasks.append(task)
             
@@ -2421,36 +2656,19 @@ async def analyze_source_chunks(pack_id: str, source_id: str, filename: str, use
                 batch_results = await asyncio.gather(*tasks, return_exceptions=True)
                 
                 # Process results
+                batch_analyses = []
                 for i, result in enumerate(batch_results):
                     chunk_idx = batch_start + i
                     
-                    if isinstance(result, ContentPolicyError):
-                        # Content policy violation - don't retry, don't deduct credits
-                        print(f"   ⚠️ Chunk {chunk_idx + 1} failed: Content policy violation")
-                        failed_chunks_count += 1
-                        log_chunk_analysis(chunk_idx, 0, 0, False, error="Content policy violation")
-                        all_analyses.append({
-                            "index": chunk_idx,
-                            "analysis": f"[Chunk {chunk_idx+1} could not be analyzed due to content policy restrictions.]",
-                            "input_tokens": 0,
-                            "output_tokens": 0,
-                            "cost": 0.0
-                        })
-                    elif isinstance(result, Exception):
-                        # Other errors
-                        print(f"   ⚠️ Chunk {chunk_idx + 1} failed: {result}")
-                        failed_chunks_count += 1
-                        log_chunk_analysis(chunk_idx, 0, 0, False, error=str(result))
-                        all_analyses.append({
-                            "index": chunk_idx,
-                            "analysis": f"[Chunk {chunk_idx+1} could not be analyzed: {str(result)}]",
-                            "input_tokens": 0,
-                            "output_tokens": 0,
-                            "cost": 0.0
-                        })
+                    if isinstance(result, Exception):
+                        category = _failure_category(result)
+                        print(f"   ⚠️ Chunk {chunk_idx + 1} failed ({category}): {result}")
+                        failed_chunk_errors.append((chunk_idx + 1, category))
+                        log_chunk_analysis(chunk_idx, 0, 0, False, error=category)
                     elif isinstance(result, dict):
                         # Successful analysis
                         all_analyses.append(result)
+                        batch_analyses.append(result)
                         successfully_processed_chunks += 1
                         total_input_tokens += result["input_tokens"]
                         total_output_tokens += result["output_tokens"]
@@ -2463,6 +2681,22 @@ async def analyze_source_chunks(pack_id: str, source_id: str, filename: str, use
                             cost=result["cost"]
                         )
                         print(f"   ✅ Chunk {chunk_idx + 1}/{len(chunks)}: {result['output_tokens']} tokens out, {result['input_tokens']} tokens in")
+
+                if batch_analyses:
+                    batch_path = (
+                        f"{user.r2_directory}/{pack_id}/{source_id}/analysis_parts/"
+                        f"batch-{batch_num:05d}.json"
+                    )
+                    batch_store_started_at = time.perf_counter()
+                    if not await upload_to_r2_async(batch_path, json.dumps(batch_analyses)):
+                        raise OSError(f"Failed to persist analysis batch {batch_num} to object storage.")
+                    persisted_batch_numbers.append(batch_num)
+                    log_import_metric(
+                        source_id,
+                        "analysis_batch_store",
+                        batch=batch_num,
+                        duration_ms=round((time.perf_counter() - batch_store_started_at) * 1000),
+                    )
                 
                 # Update progress
                 progress = 50 + int((batch_end / len(chunks)) * 40)
@@ -2471,7 +2705,7 @@ async def analyze_source_chunks(pack_id: str, source_id: str, filename: str, use
                     "target_source_id": source_id,
                     "status_param": "analyzing",
                     "progress_param": progress,
-                    "processed_chunks_param": batch_end
+                    "processed_chunks_param": successfully_processed_chunks
                 }).execute())
                 
                 print(f"   📊 Progress: {progress}% ({batch_end}/{len(chunks)} chunks complete)")
@@ -2483,58 +2717,109 @@ async def analyze_source_chunks(pack_id: str, source_id: str, filename: str, use
         # Sort analyses by index to maintain correct order
         all_analyses.sort(key=lambda x: x["index"])
         
-        # Write all analyses to files in correct order (async to avoid blocking)
-        print(f"\n📝 Writing {len(all_analyses)} analyses to files...")
-        for i, analysis_result in enumerate(all_analyses):
-            chunk_sep = f"\n\n--- Chunk {analysis_result['index']+1}/{len(chunks)} ---\n\n" if len(chunks) > 1 else "\n\n"
-            
-            # Append to pack file (async)
-            if i == 0:
-                await upload_to_r2_async(pack_analyzed_path, existing_pack_content + source_header + analysis_result["analysis"])
-            else:
-                current = await download_from_r2_async(pack_analyzed_path) or ""
-                await upload_to_r2_async(pack_analyzed_path, current + chunk_sep + analysis_result["analysis"])
-            
-            # Append to individual source file (async)
-            current_source = await download_from_r2_async(analyzed_path, silent_404=True) or ""
-            await upload_to_r2_async(analyzed_path, current_source + chunk_sep + analysis_result["analysis"])
+        # Assemble each output once to avoid repeated reads and rewrites of growing objects.
+        print(f"\n📝 Writing {len(all_analyses)} successful analyses to files...")
+        source_sections = []
+        for analysis_result in all_analyses:
+            chunk_sep = (
+                f"\n\n--- Chunk {analysis_result['index']+1}/{len(chunks)} ---\n\n"
+                if len(chunks) > 1 and source_sections
+                else ""
+            )
+            source_sections.append(f"{chunk_sep}{analysis_result['analysis']}")
+
+        source_analysis = "".join(source_sections)
+        persistence_started_at = time.perf_counter()
+        if source_analysis:
+            if not await upload_to_r2_async(analyzed_path, source_analysis):
+                raise OSError("Failed to persist source analysis to object storage.")
+            async with get_pack_analysis_lock(pack_id):
+                existing_pack_content = await download_from_r2_async(
+                    pack_analyzed_path,
+                    silent_404=True,
+                ) or ""
+                source_header = (
+                    f"\n\n--- SOURCE: {filename} ---\n\n"
+                    if existing_pack_content
+                    else f"--- SOURCE: {filename} ---\n\n"
+                )
+                if not await upload_to_r2_async(
+                    pack_analyzed_path,
+                    existing_pack_content + source_header + source_analysis
+                ):
+                    raise OSError("Failed to persist pack analysis to object storage.")
+        log_import_metric(
+            source_id,
+            "analysis_persist",
+            duration_ms=round((time.perf_counter() - persistence_started_at) * 1000),
+            analyzed_chunks=successfully_processed_chunks,
+        )
+
+        for batch_num in persisted_batch_numbers:
+            batch_path = (
+                f"{user.r2_directory}/{pack_id}/{source_id}/analysis_parts/"
+                f"batch-{batch_num:05d}.json"
+            )
+            if not await asyncio.to_thread(delete_from_r2, batch_path):
+                log_import_metric(source_id, "analysis_part_cleanup_failed", batch=batch_num)
         
         print(f"✅ All analyses written to R2")
         
-        # Update source status to completed (whether full or partial analysis)
-        # If user had limited credits, they successfully completed what they could afford
-        # Add warning if some chunks failed due to content policy
-        warning_message = None
-        if failed_chunks_count > 0:
-            warning_message = f"⚠️ WARNING: {failed_chunks_count} chunk(s) failed due to content policy restrictions. No credits were deducted for failed chunks. This may occur with documents containing sensitive personal information like receipts, invoices, or official records."
+        failure_summary = None
+        failure_categories = {
+            category: sum(1 for _, item_category in failed_chunk_errors if item_category == category)
+            for category in {item_category for _, item_category in failed_chunk_errors}
+        }
+        if failed_chunk_errors:
+            failed_indexes = ", ".join(str(index) for index, _ in failed_chunk_errors[:30])
+            category_summary = ", ".join(
+                f"{category}: {count}" for category, count in sorted(failure_categories.items())
+            )
+            failure_summary = (
+                f"Analysis incomplete: {len(failed_chunk_errors)} of {len(chunks)} chunks failed "
+                f"({category_summary}). "
+                f"Failed chunk numbers: {failed_indexes}"
+            )
+            if len(failed_chunk_errors) > 30:
+                failure_summary += ", and others"
         
         await asyncio.to_thread(lambda: supabase.rpc("update_source_status", {
             "user_uuid": user.user_id,
             "target_source_id": source_id,
-            "status_param": "completed",
+            "status_param": "failed" if failed_chunk_errors else "completed",
             "progress_param": 100,
             "total_chunks_param": len(all_chunks),  # Total chunks available in source
             "processed_chunks_param": successfully_processed_chunks,   # Only successfully analyzed chunks (triggers credit deduction)
             "total_input_tokens_param": total_input_tokens,
             "total_output_tokens_param": total_output_tokens,
             "total_cost_param": total_cost,
-            "error_message_param": warning_message  # Use error_message field for warning
+            "error_message_param": failure_summary,
         }).execute())
+        log_import_metric(
+            source_id,
+            "analysis_complete" if not failed_chunk_errors else "analysis_incomplete",
+            duration_ms=round((time.perf_counter() - analysis_started_at) * 1000),
+            analyzed_chunks=successfully_processed_chunks,
+            failed_chunks=len(failed_chunk_errors),
+            failure_categories=failure_categories,
+        )
         
         # Note: chunks_analyzed counter removed (legacy only)
         # V2 packs track processed_chunks at pack_sources level
         
-        if max_chunks is not None and len(chunks) < len(all_chunks):
+        if failed_chunk_errors:
+            print(f"Source {source_id} analysis incomplete: {len(failed_chunk_errors)} chunks failed")
+        elif max_chunks is not None and len(chunks) < len(all_chunks):
             print(f"Source {source_id} analyzed: {len(chunks)} of {len(all_chunks)} chunks (limited by available credits)")
         else:
             print(f"Source {source_id} analyzed successfully")
         
-        if failed_chunks_count > 0:
-            print(f"WARNING: {failed_chunks_count} chunk(s) failed due to content policy restrictions")
+        if failed_chunk_errors:
+            print(f"WARNING: {len(failed_chunk_errors)} chunk(s) failed during analysis")
             print(f"Credits deducted: {successfully_processed_chunks} (failed chunks did NOT deduct credits)")
         
         # NEW: Build Memory Tree from analysis (if enabled)
-        if MEMORY_TREE_ENABLED and MEMORY_TREE_AVAILABLE:
+        if not failed_chunk_errors and MEMORY_TREE_ENABLED and MEMORY_TREE_AVAILABLE:
             try:
                 # Update status to show tree is building
                 await asyncio.to_thread(lambda: supabase.rpc("update_source_status", {
@@ -2580,7 +2865,7 @@ async def analyze_source_chunks(pack_id: str, source_id: str, filename: str, use
             print(f"⚠️ [TREE] Skipping second-pass tree extraction (feature disabled or unavailable)")
         
         # Send email notification if it was a large job (5+ chunks)
-        if is_large_job and EMAIL_SERVICE_AVAILABLE:
+        if not failed_chunk_errors and is_large_job and EMAIL_SERVICE_AVAILABLE:
             try:
                 # Get pack name from database (use default if query fails)
                 pack_name = "Your Pack"
@@ -2614,6 +2899,13 @@ async def analyze_source_chunks(pack_id: str, source_id: str, filename: str, use
         
     except Exception as e:
         print(f"❌ Error analyzing source {source_id}: {e}")
+        log_import_metric(
+            source_id,
+            "analysis_failed",
+            duration_ms=round((time.perf_counter() - analysis_started_at) * 1000),
+            error_category=_failure_category(e),
+            error_type=type(e).__name__,
+        )
         
         # Update source status to failed
         await asyncio.to_thread(lambda: supabase.rpc("update_source_status", {
@@ -4070,20 +4362,7 @@ async def upload_chatgpt_conversation(
         if not pack_data:
             raise HTTPException(status_code=404, detail="Pack not found")
         
-        # Create a source for this conversation using add_pack_source RPC
         source_name = conversation.get("title", "ChatGPT Conversation")
-        source_id = str(uuid.uuid4())
-        source_result = supabase.rpc("add_pack_source", {
-            "user_uuid": user.user_id,
-            "target_pack_id": pack_id,
-            "target_source_id": source_id,
-            "source_name_param": source_name,
-            "source_type_param": "chat_export"
-        }).execute()
-        
-        if not source_result.data or len(source_result.data) == 0:
-            raise HTTPException(status_code=500, detail="Failed to create source")
-        
         # Convert conversation messages to text format
         messages = conversation.get("messages", [])
         formatted_messages = []
@@ -4093,6 +4372,26 @@ async def upload_chatgpt_conversation(
             formatted_messages.append(f"[{role}]: {content}")
         
         conversation_text = "\n\n".join(formatted_messages)
+        conversation_size = len(conversation_text.encode("utf-8"))
+        if conversation_size > MAX_UPLOAD_BYTES:
+            raise HTTPException(
+                status_code=413,
+                detail=f"Conversation exceeds the {MAX_UPLOAD_BYTES // (1024 * 1024)} MiB upload limit.",
+            )
+
+        # Create a source for this conversation using add_pack_source RPC
+        source_id = str(uuid.uuid4())
+        source_result = supabase.rpc("add_pack_source", {
+            "user_uuid": user.user_id,
+            "target_pack_id": pack_id,
+            "target_source_id": source_id,
+            "source_name_param": source_name,
+            "source_type_param": "chat_export",
+            "file_size_param": conversation_size,
+        }).execute()
+
+        if not source_result.data or len(source_result.data) == 0:
+            raise HTTPException(status_code=500, detail="Failed to create source")
         
         # Start background processing (function already defined in this file at line ~1912)
         background_tasks.add_task(
@@ -4381,6 +4680,7 @@ async def upload_source_raw(
     This avoids multipart parsing overhead and supports streaming progress on the frontend.
     """
     import asyncio
+    staged_file_path = None
     try:
         if not supabase:
             raise HTTPException(status_code=500, detail="Database not configured")
@@ -4392,26 +4692,19 @@ async def upload_source_raw(
 
         print(f"Raw upload: source={source_id}, pack={pack_id}, file={filename}, user={user.email}")
 
-        # Read raw bytes
-        content = await request.body()
-        file_size = len(content)
+        # Stage the request stream to disk before scheduling extraction.
+        staging_started_at = time.perf_counter()
+        staged_file_path, file_size = await stage_request_body(request, filename)
 
         if file_size == 0:
             raise HTTPException(status_code=400, detail="Empty file")
-
-        # Parse content based on file extension (offloaded to thread)
-        filename_lower = filename.lower()
-        if filename_lower.endswith('.zip'):
-            file_content_str = await asyncio.to_thread(extract_text_from_zip, content)
-        elif filename_lower.endswith('.pdf'):
-            file_content_str = await asyncio.to_thread(extract_text_from_pdf, content)
-        elif filename_lower.endswith(('.docx', '.doc')):
-            file_content_str = await asyncio.to_thread(extract_text_from_docx, content)
-        else:
-            try:
-                file_content_str = content.decode('utf-8')
-            except UnicodeDecodeError:
-                file_content_str = content.decode('utf-8', errors='ignore')
+        log_import_metric(
+            source_id,
+            "upload_staged",
+            duration_ms=round((time.perf_counter() - staging_started_at) * 1000),
+            file_size_bytes=file_size,
+            file_type=Path(filename).suffix.lower(),
+        )
 
         # Create source record
         result = await asyncio.to_thread(
@@ -4434,11 +4727,13 @@ async def upload_source_raw(
             extract_and_chunk_source(
                 pack_id=pack_id,
                 source_id=source_id,
-                file_content=file_content_str,
+                file_content=None,
                 filename=filename,
-                user=user
+                user=user,
+                staged_file_path=staged_file_path,
             )
         )
+        staged_file_path = None
 
         return {
             "pack_id": pack_id,
@@ -4449,8 +4744,12 @@ async def upload_source_raw(
         }
 
     except HTTPException:
+        if staged_file_path:
+            remove_staged_file(staged_file_path, source_id)
         raise
     except Exception as e:
+        if staged_file_path:
+            remove_staged_file(staged_file_path, source_id)
         print(f"Error in raw upload: {e}")
         traceback.print_exc()
         raise HTTPException(status_code=500, detail=f"Upload failed: {str(e)}")
@@ -4468,6 +4767,7 @@ async def add_source_to_pack(
     user: AuthenticatedUser = Depends(get_current_user)
     ):
     """Add a new source (file/chat export OR URL) to an existing pack"""
+    staged_file_path = None
     try:
         if not supabase:
             raise HTTPException(status_code=500, detail="Database not configured")
@@ -4557,6 +4857,12 @@ async def add_source_to_pack(
         elif text_content:
             # Handle pasted text
             print(f"DEBUG: Received pasted text content (length: {len(text_content)})")
+            text_size_bytes = len(text_content.encode("utf-8"))
+            if text_size_bytes > MAX_UPLOAD_BYTES:
+                raise HTTPException(
+                    status_code=413,
+                    detail=f"Text exceeds the {MAX_UPLOAD_BYTES // (1024 * 1024)} MiB upload limit.",
+                )
             source_id = str(uuid.uuid4())
             source_type = "text"
             source_name = source_name or f"Pasted Text ({datetime.now().strftime('%I:%M:%S %p')})"
@@ -4570,7 +4876,7 @@ async def add_source_to_pack(
                     "source_name_param": source_name,
                     "source_type_param": source_type,
                     "file_name_param": "pasted_text.txt",
-                    "file_size_param": len(text_content)
+                    "file_size_param": text_size_bytes
                 }).execute()
             )
             
@@ -4596,47 +4902,16 @@ async def add_source_to_pack(
 
         # Handle file-based sources 
         elif file:
-            # Read file content
-            content = await file.read()
-            file_size = len(content)
-            
-            # Handle different file types
-            file_content_str = ""
-            filename_lower = file.filename.lower()
-            
-            if filename_lower.endswith('.zip'):
-                # Extract supported text files or ChatGPT conversations.json from ZIP
-                try:
-                    import asyncio
-                    print("Zip file extraction")
-                    file_content_str = await asyncio.to_thread(extract_text_from_zip, content)
-                except ValueError as e:
-                    raise HTTPException(status_code=400, detail=str(e))
-                
-            elif filename_lower.endswith('.pdf'):
-                # Extract text from PDF
-                try:
-                    import asyncio
-                    print("PDF file extraction")
-                    file_content_str = await asyncio.to_thread(extract_text_from_pdf, content)
-                except ValueError as e:
-                    raise HTTPException(status_code=400, detail=str(e))
-                    
-            elif filename_lower.endswith(('.docx', '.doc')):
-                # Extract text from DOCX
-                try:
-                    import asyncio
-                    print("DOCX file extraction")
-                    file_content_str = await asyncio.to_thread(extract_text_from_docx, content)
-                except ValueError as e:
-                    raise HTTPException(status_code=400, detail=str(e))
-            else:
-                # Plain text or other format - use UTF-8 decoding with error handling
-                try:
-                    file_content_str = content.decode('utf-8')
-                except UnicodeDecodeError:
-                    # Fall back to ignoring errors for binary/non-UTF8 files
-                    file_content_str = content.decode('utf-8', errors='ignore')
+            filename = file.filename or source_name or "upload.txt"
+            staging_started_at = time.perf_counter()
+            staged_file_path, file_size = await stage_uploaded_file(file, filename)
+            log_import_metric(
+                source_id,
+                "upload_staged",
+                duration_ms=round((time.perf_counter() - staging_started_at) * 1000),
+                file_size_bytes=file_size,
+                file_type=Path(filename).suffix.lower(),
+            )
             
             # Create source record in database
             result = await asyncio.to_thread(
@@ -4646,7 +4921,7 @@ async def add_source_to_pack(
                     "target_source_id": source_id,
                     "source_name_param": source_name,
                     "source_type_param": source_type,
-                    "file_name_param": file.filename,
+                    "file_name_param": filename,
                     "file_size_param": file_size
                 }).execute()
             )
@@ -4654,16 +4929,18 @@ async def add_source_to_pack(
             if not result.data or len(result.data) == 0:
                 raise HTTPException(status_code=500, detail="Failed to create source record")
             
-            # Start background extraction and chunking (NO analysis yet, NO credit deduction)
+            # Start background extraction from the staged file (NO analysis yet, NO credit deduction)
             asyncio.create_task(
                 extract_and_chunk_source(
                     pack_id=pack_id,
                     source_id=source_id,
-                    file_content=file_content_str,
-                    filename=file.filename,
-                    user=user
+                    file_content=None,
+                    filename=filename,
+                    user=user,
+                    staged_file_path=staged_file_path,
                 )
             )
+            staged_file_path = None
             
             return {
                 "pack_id": pack_id,
@@ -4677,8 +4954,12 @@ async def add_source_to_pack(
             raise HTTPException(status_code=400, detail="Must provide file, url, or text_content")
         
     except HTTPException:
+        if staged_file_path:
+            remove_staged_file(staged_file_path, source_id)
         raise  # Re-raise HTTP exceptions as-is
     except Exception as e:
+        if staged_file_path:
+            remove_staged_file(staged_file_path, source_id)
         print(f"Error adding source to pack: {e}")
         print(f"Error type: {type(e).__name__}")
         print(f"Full traceback:")
@@ -5342,16 +5623,6 @@ async def get_pack_tree_nodes(
             .order("created_at", desc=False) \
             .execute()
         
-        if not result.data:
-            # No nodes found - tree might be disabled or not yet built
-            return {
-                "pack_id": pack_id,
-                "pack_name": None,
-                "scopes": {},
-                "total_nodes": 0,
-                "tree_available": False
-            }
-        
         # Get pack name using RPC function (bypasses RLS)
         pack_result = supabase.rpc("get_pack_details_v2", {
             "user_uuid": user.user_id,
@@ -5365,6 +5636,15 @@ async def get_pack_tree_nodes(
                 pack_name = pack_result.data.get("pack_name", "Unknown Pack")
             elif isinstance(pack_result.data, list) and len(pack_result.data) > 0:
                 pack_name = pack_result.data[0].get("pack_name", "Unknown Pack")
+
+        if not result.data:
+            return {
+                "pack_id": pack_id,
+                "pack_name": pack_name,
+                "scopes": {},
+                "total_nodes": 0,
+                "tree_available": False
+            }
         
         # Organize nodes by scope and type
         scopes = {}

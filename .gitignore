@@ -6,6 +6,7 @@
 .env.production.local
 .env.railway.production
 .env.vercel.production
+railway.env
 
 # Dependencies
 node_modules/
@@ -118,6 +119,7 @@ Thumbs.db
 # Test files and development artifacts
 test_*.py
 *_test.py
+!tests/test_import_pipeline.py
 extracted_conversation.json
 *.test.json
 
